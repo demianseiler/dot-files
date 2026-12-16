@@ -475,8 +475,23 @@ tick() {
           send_builder "$job" "$d" "CI failures" "CI failed on your PR #$pr: $failed. For each failed check, read its log (gh pr checks $pr --repo $pr_repo, then gh run view <run-id> --repo $pr_repo --log-failed). If your change caused it, fix it, re-run the gate, commit and push. If it did not (infrastructure such as a rate limit or a runner problem, or a failure that also happens on main, such as a new advisory in an audit), do not change unrelated code: re-run the failed jobs once with gh run rerun <run-id> --repo $pr_repo --failed when it is infrastructure. Then add a 'CI' section to the PR body (gh pr edit) naming each failed check, its cause and what you did. Do not merge. End with exactly one line: FACTORY: READY <pr url>" ||
             job_set "$job" ci_round 0
         else
+          # Never "ready" while CI is red. Keep watching: a re-run or a related PR landing
+          # can turn it green, and then it becomes ready on its own.
+          job_set "$job" phase ci_failing; job_set "$job" ci_failing_checks "$failed"
+          notify "PR NOT ready: CI failing" "$job: #$pr fails $failed; the builder's explanation is in the PR's CI section" request
+        fi
+        ;;
+      ci_failing)
+        pr="$(jq -r .pr "$f")"
+        checks="$(gh pr checks "$pr" -R "$pr_repo" --json name,bucket 2>/dev/null || echo '[]')"
+        (($(jq '[.[] | select(.bucket == "pending")] | length' <<<"$checks") == 0)) || continue
+        failed="$(jq -r '[.[] | select(.bucket == "fail" or .bucket == "cancel") | .name] | join(", ")' <<<"$checks")"
+        if [[ -z "$failed" ]]; then
           job_set "$job" phase ready
-          notify "PR ready, CI failing" "$job: #$pr still fails $failed; the cause is in the PR's CI section" request
+          notify "PR ready to merge" "$job: #$pr reviewed, CI now green" ready
+        elif [[ "$failed" != "$(jq -r '.ci_failing_checks // ""' "$f")" ]]; then
+          job_set "$job" ci_failing_checks "$failed"
+          info "$job: #$pr now fails $failed"
         fi
         ;;
     esac
@@ -596,6 +611,8 @@ cmd_status() {
         reviewing) stage="in review" ;;
         fixing) stage="$([[ "$(jq -r '.ci_round // 0' "$f")" == 1 ]] && echo "fixing CI" || echo "fixing findings")" ;;
         ci) stage="waiting on CI" ;;
+        ci_failing) stage="CI FAILING" ;;
+        folded) stage="folded into $(jq -r '.folded_into // "?"' "$f")" ;;
         ready) stage="READY to merge" ;;
         *) [[ "$prinfo" == "#"* ]] && stage="PR open" ;;
       esac
