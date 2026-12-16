@@ -40,7 +40,7 @@ FACTORY_BRANCH_PATTERN="feature/ISSUE-{n}"
 declare -gA FACTORY_AGENT_ARGS=(
   # Writes stay confined to the worktree; network on so tests (sockets, Redis, Postgres),
   # git push and gh work without a prompt each time (owner's decision, 2026-12-16).
-  [codex]="--sandbox workspace-write --ask-for-approval on-request -c sandbox_workspace_write.network_access=true"
+  [codex]="--sandbox workspace-write --ask-for-approval on-request -c sandbox_workspace_write.network_access=true -c check_for_update_on_startup=false"
   [pi]="--model local-llama/qwen3.8-27b"
   [claude]="--permission-mode auto"
 )
