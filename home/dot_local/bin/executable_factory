@@ -363,6 +363,23 @@ tick() {
       notify "factory: $job blocked" "${marker#FACTORY: BLOCKED }" request
       job_set "$job" blocked_notified "$marker"
     fi
+    # Codex can end a turn on its own internal error (seen in git worktrees, where .git is a
+    # file): "failed to load workspace requirements: not a directory". Resume it, a few times.
+    if [[ "$phase" == building || "$phase" == fixing ]] && [[ "$(pane_status "$pane")" =~ ^(idle|done)$ ]]; then
+      local errs seen
+      errs="$(herdr pane read "$pane" --source recent-unwrapped --lines 400 2>/dev/null | grep -c 'failed to load workspace requirements' || true)"
+      seen="$(jq -r '.internal_errors // 0' "$f")"
+      if ((errs > seen)); then
+        job_set "$job" internal_errors "$errs"
+        if ((errs <= 5)); then
+          herdr agent prompt "$(jq -r .name "$f")" "Your turn ended on an internal error of your own ('failed to load workspace requirements: not a directory'), not on anything in the task. Continue from where you stopped; your work is on disk." >/dev/null &&
+            info "$job: resumed $(jq -r .agent "$f") after an internal error ($errs)"
+        else
+          notify "factory: $job keeps failing" "$(jq -r .agent "$f") hit its internal error $errs times" request
+        fi
+        continue
+      fi
+    fi
     case "$phase" in
       building)
         pr=""
