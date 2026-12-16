@@ -6,6 +6,8 @@
 #   factory brief    <repo> <issue> --agent ...   (print the brief only, create nothing)
 #   factory status
 #   factory watch    [--interval <seconds>]   (run the review loop: PR → review → fixes → ready)
+#   factory reassign <job> --agent <agent> [--reviewer <agent>] [--review-after HH:MM] [--note <text>]
+#                    (hand a stopped job, and its uncommitted work, to another agent in the same worktree)
 #   factory pause    <job>   /   factory resume <job>   (the watcher skips a paused job)
 #   factory clean    <job> [--force]
 #   factory health
@@ -402,7 +404,15 @@ tick() {
           [[ -n "$pr" ]] || continue
         fi
         [[ "$pr" =~ ^[0-9]+$ ]] || { warn "$job reported a PR but none was found yet"; continue; }
-        reviewer="${FACTORY_REVIEWER[$(jq -r .agent "$f")]:-claude}"
+        if (( $(jq -r '.review_after // 0' "$f") > $(date +%s) )); then
+          if [[ "$(jq -r '.review_hold_notified // ""' "$f")" != yes ]]; then
+            notify "factory: $job PR #$pr open" "review held until $(date -d "@$(jq -r .review_after "$f")" +%H:%M)" done
+            job_set "$job" review_hold_notified yes
+          fi
+          continue
+        fi
+        reviewer="$(jq -r '.reviewer // empty' "$f")"
+        reviewer="${reviewer:-${FACTORY_REVIEWER[$(jq -r .agent "$f")]:-claude}}"
         info "$job opened PR #$pr; starting review by $reviewer"
         if (cmd_review "$(jq -r .repo "$f")" "$pr" --agent "$reviewer"); then
           job_set "$job" pr "$pr"; job_set "$job" review_job "$(jq -r .repo "$f")-pr$pr"; job_set "$job" phase reviewing
@@ -460,6 +470,45 @@ tick() {
         ;;
     esac
   done
+}
+
+cmd_reassign() {
+  local job="" agent="" reviewer="" after="" note=""
+  while (($#)); do
+    case "$1" in
+      --agent) agent="$2"; shift 2 ;;
+      --reviewer) reviewer="$2"; shift 2 ;;
+      --review-after) after="$2"; shift 2 ;;
+      --note) note="$2"; shift 2 ;;
+      -*) die "reassign: unknown flag $1" ;;
+      *) job="$1"; shift ;;
+    esac
+  done
+  [[ -n "$job" && -f "$JOBS_DIR/$job/job.json" && -n "$agent" ]] || die "usage: factory reassign <job> --agent <agent>"
+  check_agent "$agent"; [[ -z "$reviewer" ]] || check_agent "$reviewer"
+  need_herdr
+  local f="$JOBS_DIR/$job/job.json" pane old name
+  [[ "$(jq -r .kind "$f")" == build ]] || die "only build jobs can be reassigned"
+  pane="$(jq -r .pane_id "$f")"; old="$(jq -r .agent "$f")"
+  # The old agent must be gone: its pane back at a shell prompt.
+  herdr agent get "$pane" >/dev/null 2>&1 && die "an agent is still running in $pane; quit it first (Ctrl+C in its workspace)"
+  [[ "$reviewer" != "$agent" ]] || die "the reviewer can't be the new builder"
+  [[ "$agent" != pi ]] || llm_check || die "local model is busy"
+  name="$agent-$job"; name="${name:0:32}"
+  local tmp; tmp="$(mktemp)"
+  jq --arg a "$agent" --arg n "$name" --arg r "$reviewer" --arg old "$old" '
+    .agent = $a | .name = $n | .phase = "building" | .paused = "" | .internal_errors = "0"
+    | .blocked_notified = "" | .previous_agents = ((.previous_agents // []) + [$old])
+    | if $r != "" then .reviewer = $r else . end' "$f" >"$tmp" && mv "$tmp" "$f"
+  if [[ -n "$after" ]]; then
+    local ts; ts="$(date -d "$after" +%s)" || die "bad --review-after time '$after'"
+    ((ts > $(date +%s))) || ts="$(date -d "tomorrow $after" +%s)"
+    job_set "$job" review_after "$ts"; job_set "$job" review_hold_notified ""
+  fi
+  local prompt="Your task brief is in the file $JOBS_DIR/$job/brief.md. Another agent ($old) started this task in this worktree and stopped before finishing; its work is here, committed and uncommitted (see git log origin/main..HEAD, git status and git diff). Read the brief in full, check that work against it, then finish the task from start to finish. The brief is the whole task."
+  [[ -n "$note" ]] && prompt+=" Owner's note: $note"
+  start_agent "$name" "$agent" "$pane" "$JOBS_DIR/$job/brief.md" "$prompt"
+  ok "reassigned $job: $old → $agent${reviewer:+ (reviewer $reviewer)}${after:+, review held until $after}"
 }
 
 cmd_pause() { # pause/resume <job>: the watcher leaves a paused job alone
@@ -624,6 +673,7 @@ case "$cmd" in
   clean) cmd_clean "$@" ;;
   watch) cmd_watch "$@" ;;
   pause | resume) cmd_pause "$cmd" "$@" ;;
+  reassign) cmd_reassign "$@" ;;
   tick) need_herdr; tick ;;
   health) cmd_health "$@" ;;
   -h | --help | help | "") usage ;;
