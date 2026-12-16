@@ -6,6 +6,7 @@
 #   factory brief    <repo> <issue> --agent ...   (print the brief only, create nothing)
 #   factory status
 #   factory watch    [--interval <seconds>]   (run the review loop: PR → review → fixes → ready)
+#   factory pause    <job>   /   factory resume <job>   (the watcher skips a paused job)
 #   factory clean    <job> [--force]
 #   factory health
 #
@@ -357,6 +358,7 @@ tick() {
     f="$d/job.json"; [[ -f "$f" ]] || continue
     [[ "$(jq -r .kind "$f")" == build ]] || continue
     job="$(jq -r .job "$f")"; phase="$(jq -r '.phase // "building"' "$f")"
+    [[ "$(jq -r '.paused // ""' "$f")" == yes ]] && continue
     pane="$(jq -r .pane_id "$f")"; pr_repo="$(jq -r .pr_repo "$f")"
     marker="$(pane_marker "$pane")"
     if [[ "$marker" == "FACTORY: BLOCKED"* && "$(jq -r '.blocked_notified // ""' "$f")" != "$marker" ]]; then
@@ -455,6 +457,13 @@ tick() {
   done
 }
 
+cmd_pause() { # pause/resume <job>: the watcher leaves a paused job alone
+  local job="${2:-}"
+  [[ -n "$job" && -f "$JOBS_DIR/$job/job.json" ]] || die "usage: factory $1 <job>"
+  if [[ "$1" == pause ]]; then job_set "$job" paused yes; ok "paused $job (its agent keeps its state; factory resume $job)"
+  else job_set "$job" paused ""; ok "resumed $job; the watcher will pick it up on its next pass"; fi
+}
+
 cmd_watch() {
   local interval=60
   [[ "${1:-}" == --interval ]] && interval="$2"
@@ -525,6 +534,7 @@ cmd_status() {
         ready) stage="READY to merge" ;;
         *) [[ "$prinfo" == "#"* ]] && stage="PR open" ;;
       esac
+      [[ "$(jq -r '.paused // ""' "$f")" == yes ]] && stage="PAUSED ($stage)"
     fi
     marker="$(pane_marker "$pane")"
     # shellcheck disable=SC2059
@@ -608,6 +618,7 @@ case "$cmd" in
   status | ls) cmd_status "$@" ;;
   clean) cmd_clean "$@" ;;
   watch) cmd_watch "$@" ;;
+  pause | resume) cmd_pause "$cmd" "$@" ;;
   tick) need_herdr; tick ;;
   health) cmd_health "$@" ;;
   -h | --help | help | "") usage ;;
