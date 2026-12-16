@@ -369,6 +369,15 @@ tick() {
           notify "PR ready to merge" "$job: #$(jq -r .pr "$f") reviewed, no findings" done
         else
           [[ -f "$d/findings.md" ]] || { warn "$job: review reported $n findings but wrote no file"; continue; }
+          # Pi runs on the local model: hold the findings while its server is down (e.g. a rebuild).
+          if [[ "$(jq -r .agent "$f")" == pi ]] && ! curl -sf -m 5 "$FACTORY_LOCAL_LLM_URL/health" >/dev/null; then
+            if [[ "$(jq -r '.waiting_llm // ""' "$f")" != yes ]]; then
+              notify "factory: $job waiting" "findings are ready, but the local model is not answering" request
+              job_set "$job" waiting_llm yes
+            fi
+            continue
+          fi
+          job_set "$job" waiting_llm ""
           herdr agent prompt "$builder_name" "A code review of your PR found $n issue(s). They are in $d/findings.md. Fix every finding that is a real problem, with tests where it applies; if you disagree with one, keep the code and say why. Re-run the gate, commit, and push to the same branch. Then add a 'Review' section to the PR body (gh pr edit) listing each finding and what you did about it. Do not merge. End with exactly one line: FACTORY: READY <pr url>" >/dev/null &&
             job_set "$job" phase fixing && info "$job: $n findings sent to $builder_name"
         fi
