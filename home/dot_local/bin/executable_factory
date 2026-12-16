@@ -320,12 +320,20 @@ job_set() { # job_set <job> <key> <value>
 }
 
 notify() { # notify <title> <body> <done|request|ready>
-  if [[ "$3" == ready && -f "${FACTORY_READY_SOUND:-}" ]]; then
-    herdr notification show "$1" --body "$2" --sound none >/dev/null 2>&1 || true
-    (timeout 10 pw-play "$FACTORY_READY_SOUND" || timeout 10 paplay "$FACTORY_READY_SOUND") >/dev/null 2>&1 &
+  # factory plays its own sound for "ready" and "needs you", so neither depends on herdr
+  # deciding to show its popup; herdr's popup still carries the text.
+  local sound="" out
+  case "$3" in
+    ready) sound="${FACTORY_READY_SOUND:-}" ;;
+    request) sound="${FACTORY_ATTENTION_SOUND:-}" ;;
+  esac
+  if [[ -n "$sound" && -f "$sound" ]]; then
+    out="$(herdr notification show "$1" --body "$2" --sound none 2>&1)" || true
+    (timeout 10 pw-play "$sound" || timeout 10 paplay "$sound") >/dev/null 2>&1 &
   else
-    herdr notification show "$1" --body "$2" --sound "${3/ready/done}" >/dev/null 2>&1 || true
+    out="$(herdr notification show "$1" --body "$2" --sound "$3" 2>&1)" || true
   fi
+  jq -e '.result.shown' <<<"$out" >/dev/null 2>&1 || warn "herdr did not show the popup: $(head -c 200 <<<"$out")"
   info "$1: $2"
 }
 
