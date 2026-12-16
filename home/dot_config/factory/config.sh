@@ -41,8 +41,8 @@ declare -gA FACTORY_AGENT_ARGS=(
   # The sandbox is the guardrail (owner's decisions, 2026-12-16): writes confined to the
   # worktree, network on so tests (sockets, Redis, Postgres), git push and gh work, and
   # Codex never asks; anything the sandbox blocks fails and Codex works around it or
-  # reports BLOCKED.
-  [codex]="--sandbox workspace-write --ask-for-approval never -c sandbox_workspace_write.network_access=true -c check_for_update_on_startup=false"
+  # reports BLOCKED. The pnpm package store is writable too, so dependency changes install.
+  [codex]="--sandbox workspace-write --ask-for-approval never -c sandbox_workspace_write.network_access=true -c check_for_update_on_startup=false -c sandbox_workspace_write.writable_roots=[\"$HOME/.local/share/pnpm/store\"]"
   [pi]="--model local-llama/qwen3.8-27b"
   [claude]="--permission-mode auto"
 )
