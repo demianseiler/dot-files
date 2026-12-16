@@ -21,7 +21,7 @@ declare -gA FACTORY_REPO_GATE=(
 
 # Extra gate guidance, shown under the gate in the brief.
 declare -gA FACTORY_REPO_GATE_NOTES=(
-  [station]="If you touch backend endpoints, entities or migrations, also run the e2e suite. It shares one database with every other worktree, so always run it under the lock: \`flock /tmp/station-e2e.lock pnpm --filter backend test:e2e\` (needs \`docker-compose up -d database\` from the main checkout)."
+  [station]="If you touch backend endpoints, entities or migrations, also run the e2e suite. It shares one database with every other worktree, so always run it under the lock: \`flock /tmp/station-e2e.lock pnpm --filter backend test:e2e\` (needs \`docker compose up -d database redis\` from the main checkout; if either is down, say so instead of treating its failures as yours)."
   [station-bot]="If you touch database code or migrations, also run \`flock /tmp/station-bot-integration.lock npm run test:integration\`."
 )
 
