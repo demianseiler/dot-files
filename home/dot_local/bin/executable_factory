@@ -301,26 +301,61 @@ cmd_review() {
 
 # ── status ───────────────────────────────────────────────────────────────────
 
+# Where a build job is, judged from its worktree: exploring → editing → committed.
+job_stage() { # job_stage <worktree>
+  local wt="$1" ahead changed
+  [[ -d "$wt" ]] || { echo "no worktree"; return; }
+  ahead="$(git -C "$wt" rev-list --count origin/main..HEAD 2>/dev/null || echo 0)"
+  changed="$(git -C "$wt" status --porcelain 2>/dev/null | wc -l)"
+  if ((ahead > 0)); then
+    echo "committed ($ahead)$( ((changed > 0)) && echo "+$changed")"
+  elif ((changed > 0)); then
+    echo "editing ($changed files)"
+  else
+    echo "exploring"
+  fi
+}
+
+# Context used, from the agent's own status line (Pi: "67.8%/66k"; Codex: "NN% context left").
+pane_context() {
+  local snap
+  snap="$(herdr pane read "$1" --source visible 2>/dev/null)" || { echo "-"; return; }
+  if [[ "$snap" =~ ([0-9]+(\.[0-9]+)?%)/[0-9]+k ]]; then
+    echo "${BASH_REMATCH[1]} used"
+  elif [[ "$snap" =~ ([0-9]+%)\ context\ left ]]; then
+    echo "${BASH_REMATCH[1]} left"
+  else
+    echo "-"
+  fi
+}
+
 cmd_status() {
   need_herdr
   shopt -s nullglob
   local dirs=("$JOBS_DIR"/*/)
   ((${#dirs[@]})) || { info "no jobs"; return; }
-  printf '%-22s %-7s %-7s %-9s %-26s %s\n' JOB KIND AGENT STATE PR LAST-REPORT
-  local d f job kind agent pane st prinfo marker pr_repo branch
+  local fmt='%-15s %-6s %-6s %-8s %-22s %-11s %-12s %s\n'
+  # shellcheck disable=SC2059
+  printf "$fmt" JOB KIND AGENT STATE PROGRESS CONTEXT PR LAST-REPORT
+  local d f job kind agent pane st prinfo marker pr_repo branch stage ctx
   for d in "${dirs[@]}"; do
     f="$d/job.json"; [[ -f "$f" ]] || continue
     job="$(jq -r .job "$f")"; kind="$(jq -r .kind "$f")"; agent="$(jq -r .agent "$f")"
     pane="$(jq -r .pane_id "$f")"; pr_repo="$(jq -r .pr_repo "$f")"; branch="$(jq -r .branch "$f")"
     st="$(pane_status "$pane")"
+    ctx="$(pane_context "$pane")"
     if [[ "$kind" == review ]]; then
-      prinfo="#$(jq -r .pr "$f") (review)"
+      prinfo="#$(jq -r .pr "$f") review"
+      stage="reviewing"
     else
       prinfo="$(gh pr list -R "$pr_repo" --head "$branch" --state all --json number,state \
         -q '.[0] | if . then "#\(.number) \(.state)" else "-" end' 2>/dev/null || echo "?")"
+      stage="$(job_stage "$(jq -r .worktree "$f")")"
+      [[ "$prinfo" == "#"* ]] && stage="PR open"
     fi
     marker="$(pane_marker "$pane")"
-    printf '%-22s %-7s %-7s %-9s %-26s %s\n' "$job" "$kind" "$agent" "$st" "$prinfo" "${marker:--}"
+    # shellcheck disable=SC2059
+    printf "$fmt" "$job" "$kind" "$agent" "$st" "$stage" "$ctx" "$prinfo" "${marker:--}"
   done
 }
 
