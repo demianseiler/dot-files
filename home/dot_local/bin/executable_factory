@@ -414,7 +414,10 @@ tick() {
         reviewer="$(jq -r '.reviewer // empty' "$f")"
         reviewer="${reviewer:-${FACTORY_REVIEWER[$(jq -r .agent "$f")]:-claude}}"
         info "$job opened PR #$pr; starting review by $reviewer"
-        if (cmd_review "$(jq -r .repo "$f")" "$pr" --agent "$reviewer"); then
+        # A per-job owner exception lets the builder's own kind review (a separate session).
+        local -a rflags=()
+        [[ "$(jq -r '.same_kind_review // ""' "$f")" == yes ]] && rflags=(--force)
+        if (cmd_review "$(jq -r .repo "$f")" "$pr" --agent "$reviewer" "${rflags[@]}"); then
           job_set "$job" pr "$pr"; job_set "$job" review_job "$(jq -r .repo "$f")-pr$pr"; job_set "$job" phase reviewing
         else
           warn "could not start the review of $job's PR #$pr; will retry"
