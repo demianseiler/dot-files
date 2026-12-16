@@ -1,0 +1,391 @@
+#!/usr/bin/env bash
+# factory — dispatch GitHub tickets to coding agents, one herdr worktree each.
+#
+#   factory dispatch <repo> <issue> --agent codex|pi|claude [--issue-repo <repo>] [--note <text>] [--dry-run] [--force]
+#   factory review   <repo> <pr>    --agent codex|pi|claude [--force]
+#   factory brief    <repo> <issue> --agent ...   (print the brief only, create nothing)
+#   factory status
+#   factory clean    <job> [--force]
+#   factory health
+#
+# Config: ~/.config/factory/config.sh (repos, gates, agent args).
+# State:  ~/.local/state/factory/jobs/<job>/ (job.json, brief.md, install.log).
+set -euo pipefail
+shopt -u patsub_replacement 2>/dev/null || true # keep '&' literal in ${var//pat/rep}
+
+CONFIG_DIR="${FACTORY_CONFIG_DIR:-$HOME/.config/factory}"
+STATE_DIR="${FACTORY_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/factory}"
+JOBS_DIR="$STATE_DIR/jobs"
+AGENTS=(codex pi claude)
+
+# shellcheck source=/dev/null
+source "$CONFIG_DIR/config.sh"
+
+# ── helpers ──────────────────────────────────────────────────────────────────
+
+die() { printf 'factory: %s\n' "$*" >&2; exit 1; }
+info() { printf '\033[2m›\033[0m %s\n' "$*" >&2; }
+ok() { printf '\033[32m✓\033[0m %s\n' "$*" >&2; }
+warn() { printf '\033[33m!\033[0m %s\n' "$*" >&2; }
+
+usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit "${1:-0}"; }
+
+need_herdr() {
+  [[ "${HERDR_ENV:-}" == 1 ]] || die "not running inside a herdr pane (HERDR_ENV != 1)"
+  command -v herdr >/dev/null || die "herdr not on PATH"
+}
+
+repo_path() {
+  local name="$1"
+  [[ -n "${FACTORY_REPO_PATH[$name]:-}" ]] || die "unknown repo '$name' (known: ${!FACTORY_REPO_PATH[*]})"
+  printf '%s\n' "${FACTORY_REPO_PATH[$name]}"
+}
+
+gh_repo() { (cd "$(repo_path "$1")" && gh repo view --json nameWithOwner -q .nameWithOwner); }
+
+check_agent() {
+  local a="$1" x
+  for x in "${AGENTS[@]}"; do [[ "$a" == "$x" ]] && return 0; done
+  die "unknown agent '$a' (use: ${AGENTS[*]})"
+}
+
+# render <template-file> <assoc-array-name>: replace {{KEY}} with values.
+render() {
+  local tpl key
+  tpl="$(<"$1")"
+  local -n vars="$2"
+  for key in "${!vars[@]}"; do tpl="${tpl//"{{$key}}"/${vars[$key]}}"; done
+  printf '%s\n' "$tpl"
+}
+
+slugify() { tr '[:upper:]' '[:lower:]' <<<"$1" | sed -E 's/[^a-z0-9]+/-/g; s/^-+|-+$//g' | cut -c1-40 | sed -E 's/-+$//'; }
+
+job_json() { jq -r "$2 // empty" "$JOBS_DIR/$1/job.json"; }
+
+pane_status() {
+  herdr agent get "$1" 2>/dev/null | jq -r '.result.agent.agent_status // "unknown"' 2>/dev/null || echo "exited"
+}
+
+pane_marker() {
+  herdr pane read "$1" --source recent-unwrapped --lines 400 2>/dev/null |
+    grep -oE 'FACTORY: (PR|BLOCKED|REVIEW)[^[:cntrl:]]*' | tail -n1 || true
+}
+
+llm_check() {
+  local url="$FACTORY_LOCAL_LLM_URL"
+  curl -sf -m 5 "$url/health" >/dev/null || die "local model not answering at $url (IP changed? update FACTORY_LOCAL_LLM_URL and ~/.pi/agent/models.json)"
+  if curl -sf -m 5 "$url/slots" | jq -e 'any(.[]; .is_processing)' >/dev/null 2>&1; then
+    return 1
+  fi
+  return 0
+}
+
+pi_busy_job() {
+  local d
+  for d in "$JOBS_DIR"/*/; do
+    [[ -f "$d/job.json" ]] || continue
+    [[ "$(jq -r .agent "$d/job.json")" == pi ]] || continue
+    [[ "$(pane_status "$(jq -r .pane_id "$d/job.json")")" == working ]] && { basename "$d"; return 0; }
+  done
+  return 1
+}
+
+start_agent() { # start_agent <name> <kind> <pane> <brief-path> <prompt>
+  local name="$1" kind="$2" pane="$3" prompt="$5" try
+  local -a args
+  read -r -a args <<<"${FACTORY_AGENT_ARGS[$kind]:-}"
+  for try in 1 2 3; do
+    if herdr agent start "$name" --kind "$kind" --pane "$pane" --timeout 90000 -- "${args[@]}" >/dev/null; then break; fi
+    [[ $try == 3 ]] && die "agent '$name' did not start in $pane (inspect it with: herdr pane read $pane)"
+    sleep 3
+  done
+  ok "$kind started as '$name' in $pane"
+  if herdr agent prompt "$name" "$prompt" --wait --until working --until blocked --timeout 30000 >/dev/null; then
+    ok "brief submitted; $name is working"
+  else
+    warn "brief submitted but no activity seen yet; check with: herdr agent read $name"
+  fi
+}
+
+# ── dispatch ─────────────────────────────────────────────────────────────────
+
+cmd_dispatch() {
+  local repo="" issue="" agent="" issue_repo="" note="" dry=0 force=0
+  while (($#)); do
+    case "$1" in
+      --agent) agent="$2"; shift 2 ;;
+      --issue-repo) issue_repo="$2"; shift 2 ;;
+      --note) note="$2"; shift 2 ;;
+      --dry-run) dry=1; shift ;;
+      --force) force=1; shift ;;
+      -*) die "dispatch: unknown flag $1" ;;
+      *) if [[ -z "$repo" ]]; then repo="$1"; elif [[ -z "$issue" ]]; then issue="${1#\#}"; else die "dispatch: extra argument $1"; fi; shift ;;
+    esac
+  done
+  [[ -n "$repo" && "$issue" =~ ^[0-9]+$ ]] || die "usage: factory dispatch <repo> <issue> --agent <agent>"
+  [[ -n "$agent" ]] || die "dispatch: --agent is required (${AGENTS[*]})"
+  check_agent "$agent"
+  issue_repo="${issue_repo:-$repo}"
+
+  local path pr_repo iss_repo
+  path="$(repo_path "$repo")"
+  pr_repo="$(gh_repo "$repo")"
+  iss_repo="$(gh_repo "$issue_repo")"
+
+  local j title body url milestone state
+  j="$(gh issue view "$issue" -R "$iss_repo" --json title,body,url,milestone,state)" || die "cannot read issue $iss_repo#$issue"
+  title="$(jq -r .title <<<"$j")"
+  body="$(jq -r .body <<<"$j")"
+  url="$(jq -r .url <<<"$j")"
+  milestone="$(jq -r '.milestone.title // empty' <<<"$j")"
+  state="$(jq -r .state <<<"$j")"
+  [[ "$state" == OPEN || $force == 1 ]] || die "$iss_repo#$issue is $state (use --force to work it anyway)"
+
+  local job="$repo-$issue" branch="${FACTORY_BRANCH_PATTERN//\{n\}/$issue}"
+  branch="${branch//\{slug\}/$(slugify "$title")}"
+  local name="$agent-$repo-$issue"
+  name="${name:0:32}"
+
+  local issue_ref closes milestone_flag=""
+  if [[ "$iss_repo" == "$pr_repo" ]]; then
+    issue_ref="#$issue"; closes="Closes #$issue"
+  else
+    issue_ref="$iss_repo#$issue"; closes="Part of $iss_repo#$issue"
+  fi
+  # The milestone flag only applies when the issue lives in the PR's repo.
+  [[ -n "$milestone" && "$iss_repo" == "$pr_repo" ]] && milestone_flag="--milestone \"$milestone\" "
+
+  if [[ $dry == 0 ]]; then
+    need_herdr
+    [[ ! -e "$JOBS_DIR/$job" ]] || die "job $job already exists (factory status / factory clean $job)"
+    git -C "$path" show-ref --verify --quiet "refs/heads/$branch" && die "branch $branch already exists in $path"
+    if [[ "$agent" == pi ]]; then
+      llm_check || { [[ $force == 1 ]] || die "local model is busy with another request (--force to queue behind it)"; }
+      local busy
+      if busy="$(pi_busy_job)" && [[ $force == 0 ]]; then die "Pi is already working job $busy; one Pi job at a time (--force to override)"; fi
+    fi
+  fi
+
+  local worktree="(created at dispatch)" ws="" pane=""
+  local jobdir="$JOBS_DIR/$job"
+
+  if [[ $dry == 0 ]]; then
+    info "fetching origin/main in $repo"
+    git -C "$path" fetch --quiet origin main
+    local label="#$issue ${title:0:40}"
+    local wt
+    wt="$(herdr worktree create --cwd "$path" --branch "$branch" --base origin/main --label "$label" --no-focus)" ||
+      die "herdr worktree create failed"
+    worktree="$(jq -r .result.worktree.path <<<"$wt")"
+    ws="$(jq -r .result.workspace.workspace_id <<<"$wt")"
+    pane="$(jq -r .result.root_pane.pane_id <<<"$wt")"
+    ok "worktree $worktree on $branch (workspace $ws)"
+    mkdir -p "$jobdir"
+
+    local f
+    for f in ${FACTORY_REPO_COPY[$repo]:-}; do
+      if [[ -f "$path/$f" ]]; then
+        mkdir -p "$(dirname "$worktree/$f")"; cp -n "$path/$f" "$worktree/$f"
+      fi
+    done
+
+    local install="${FACTORY_REPO_INSTALL[$repo]:-}"
+    if [[ -n "$install" ]]; then
+      info "installing dependencies: $install"
+      (cd "$worktree" && bash -c "$install") >"$jobdir/install.log" 2>&1 ||
+        die "install failed; see $jobdir/install.log (worktree kept for inspection; factory clean $job --force removes it)"
+      ok "dependencies installed"
+    fi
+  fi
+
+  local notes_block="" agent_notes=""
+  [[ -n "$note" ]] && notes_block=$'## Owner\'s notes\n\n'"$note"$'\n'
+  [[ -f "$CONFIG_DIR/agent-$agent.md" ]] && agent_notes="$(<"$CONFIG_DIR/agent-$agent.md")"
+
+  local -A v=(
+    [REPO]="$repo" [ISSUE_REF]="$issue_ref" [TITLE]="$title" [ISSUE_URL]="$url"
+    [MILESTONE]="${milestone:-none}" [MILESTONE_FLAG]="$milestone_flag"
+    [WORKTREE]="$worktree" [BRANCH]="$branch" [PR_REPO]="$pr_repo" [CLOSES_LINE]="$closes"
+    [BODY]="$body" [NOTES]="$notes_block" [GATE]="${FACTORY_REPO_GATE[$repo]:-}"
+    [GATE_NOTES]="${FACTORY_REPO_GATE_NOTES[$repo]:-}" [AGENT_NOTES]="$agent_notes"
+  )
+
+  if [[ $dry == 1 ]]; then
+    render "$CONFIG_DIR/brief.md" v
+    info "dry run: brief for $agent on $job (branch $branch); nothing created"
+    return
+  fi
+
+  render "$CONFIG_DIR/brief.md" v >"$jobdir/brief.md"
+  jq -n --arg job "$job" --arg kind build --arg repo "$repo" --arg issue "$issue" --arg issue_repo "$iss_repo" \
+    --arg pr_repo "$pr_repo" --arg title "$title" --arg agent "$agent" --arg name "$name" --arg branch "$branch" \
+    --arg worktree "$worktree" --arg ws "$ws" --arg pane "$pane" --arg at "$(date -Iseconds)" \
+    '{job:$job,kind:$kind,repo:$repo,issue:$issue,issue_repo:$issue_repo,pr_repo:$pr_repo,title:$title,agent:$agent,
+      name:$name,branch:$branch,worktree:$worktree,workspace_id:$ws,pane_id:$pane,created_at:$at}' >"$jobdir/job.json"
+
+  start_agent "$name" "$agent" "$pane" "$jobdir/brief.md" \
+    "Your task brief is in the file $jobdir/brief.md. Read it in full, then carry out the task from start to finish. The brief is the whole task."
+  ok "dispatched $job → $agent. Watch it in herdr workspace '#$issue …' or run: factory status"
+}
+
+# ── review ───────────────────────────────────────────────────────────────────
+
+cmd_review() {
+  local repo="" pr="" agent="" force=0
+  while (($#)); do
+    case "$1" in
+      --agent) agent="$2"; shift 2 ;;
+      --force) force=1; shift ;;
+      -*) die "review: unknown flag $1" ;;
+      *) if [[ -z "$repo" ]]; then repo="$1"; elif [[ -z "$pr" ]]; then pr="${1#\#}"; else die "review: extra argument $1"; fi; shift ;;
+    esac
+  done
+  [[ -n "$repo" && "$pr" =~ ^[0-9]+$ && -n "$agent" ]] || die "usage: factory review <repo> <pr> --agent <agent>"
+  check_agent "$agent"
+  need_herdr
+
+  local path pr_repo j head title url
+  path="$(repo_path "$repo")"
+  pr_repo="$(gh_repo "$repo")"
+  j="$(gh pr view "$pr" -R "$pr_repo" --json headRefName,title,url,state)" || die "cannot read PR $pr_repo#$pr"
+  head="$(jq -r .headRefName <<<"$j")"; title="$(jq -r .title <<<"$j")"; url="$(jq -r .url <<<"$j")"
+
+  # No model reviews its own work.
+  local d builder=""
+  for d in "$JOBS_DIR"/*/; do
+    [[ -f "$d/job.json" ]] || continue
+    if [[ "$(jq -r .branch "$d/job.json")" == "$head" && "$(jq -r .kind "$d/job.json")" == build ]]; then
+      builder="$(jq -r .agent "$d/job.json")"
+    fi
+  done
+  [[ "$builder" != "$agent" || $force == 1 ]] || die "$agent built this PR; pick a different reviewer (--force to override)"
+  [[ "$agent" != pi ]] || llm_check || [[ $force == 1 ]] || die "local model is busy (--force to queue behind it)"
+
+  local job="$repo-pr$pr" name="$agent-review-$repo-$pr" branch="review/PR-$pr"
+  name="${name:0:32}"
+  [[ ! -e "$JOBS_DIR/$job" ]] || die "job $job already exists (factory clean $job)"
+
+  info "fetching $head"
+  git -C "$path" fetch --quiet origin "$head"
+  local wt worktree ws pane
+  wt="$(herdr worktree create --cwd "$path" --branch "$branch" --base "origin/$head" --label "review #$pr" --no-focus)" ||
+    die "herdr worktree create failed"
+  worktree="$(jq -r .result.worktree.path <<<"$wt")"
+  ws="$(jq -r .result.workspace.workspace_id <<<"$wt")"
+  pane="$(jq -r .result.root_pane.pane_id <<<"$wt")"
+  ok "review worktree $worktree (workspace $ws)"
+
+  local jobdir="$JOBS_DIR/$job"
+  mkdir -p "$jobdir"
+  local -A v=([PR_REPO]="$pr_repo" [PR]="$pr" [PR_TITLE]="$title" [PR_URL]="$url" [WORKTREE]="$worktree")
+  render "$CONFIG_DIR/review.md" v >"$jobdir/brief.md"
+  jq -n --arg job "$job" --arg repo "$repo" --arg pr "$pr" --arg pr_repo "$pr_repo" --arg title "$title" \
+    --arg agent "$agent" --arg name "$name" --arg branch "$branch" --arg worktree "$worktree" --arg ws "$ws" \
+    --arg pane "$pane" --arg at "$(date -Iseconds)" \
+    '{job:$job,kind:"review",repo:$repo,pr:$pr,pr_repo:$pr_repo,title:$title,agent:$agent,name:$name,branch:$branch,
+      worktree:$worktree,workspace_id:$ws,pane_id:$pane,created_at:$at}' >"$jobdir/job.json"
+
+  start_agent "$name" "$agent" "$pane" "$jobdir/brief.md" \
+    "Your review brief is in the file $jobdir/brief.md. Read it in full, then do the review it describes. Do not change code, push, or comment on the PR."
+  ok "review of $pr_repo#$pr → $agent"
+}
+
+# ── status ───────────────────────────────────────────────────────────────────
+
+cmd_status() {
+  need_herdr
+  shopt -s nullglob
+  local dirs=("$JOBS_DIR"/*/)
+  ((${#dirs[@]})) || { info "no jobs"; return; }
+  printf '%-22s %-7s %-7s %-9s %-26s %s\n' JOB KIND AGENT STATE PR LAST-REPORT
+  local d f job kind agent pane st prinfo marker pr_repo branch
+  for d in "${dirs[@]}"; do
+    f="$d/job.json"; [[ -f "$f" ]] || continue
+    job="$(jq -r .job "$f")"; kind="$(jq -r .kind "$f")"; agent="$(jq -r .agent "$f")"
+    pane="$(jq -r .pane_id "$f")"; pr_repo="$(jq -r .pr_repo "$f")"; branch="$(jq -r .branch "$f")"
+    st="$(pane_status "$pane")"
+    if [[ "$kind" == review ]]; then
+      prinfo="#$(jq -r .pr "$f") (review)"
+    else
+      prinfo="$(gh pr list -R "$pr_repo" --head "$branch" --state all --json number,state \
+        -q '.[0] | if . then "#\(.number) \(.state)" else "-" end' 2>/dev/null || echo "?")"
+    fi
+    marker="$(pane_marker "$pane")"
+    printf '%-22s %-7s %-7s %-9s %-26s %s\n' "$job" "$kind" "$agent" "$st" "$prinfo" "${marker:--}"
+  done
+}
+
+# ── clean ────────────────────────────────────────────────────────────────────
+
+cmd_clean() {
+  local job="" force=0
+  while (($#)); do
+    case "$1" in
+      --force) force=1; shift ;;
+      -*) die "clean: unknown flag $1" ;;
+      *) job="$1"; shift ;;
+    esac
+  done
+  [[ -n "$job" && -f "$JOBS_DIR/$job/job.json" ]] || die "usage: factory clean <job> (see factory status)"
+  need_herdr
+  local f="$JOBS_DIR/$job/job.json" kind repo path branch ws worktree pr_repo prstate
+  kind="$(jq -r .kind "$f")"; repo="$(jq -r .repo "$f")"; branch="$(jq -r .branch "$f")"
+  ws="$(jq -r .workspace_id "$f")"; worktree="$(jq -r .worktree "$f")"; pr_repo="$(jq -r .pr_repo "$f")"
+  path="$(repo_path "$repo")"
+
+  if [[ "$kind" == build && $force == 0 ]]; then
+    prstate="$(gh pr list -R "$pr_repo" --head "$branch" --state all --json state -q '.[0].state // "NONE"')"
+    [[ "$prstate" == MERGED || "$prstate" == CLOSED ]] ||
+      die "$job's PR is $prstate; clean only after merge or close (--force to discard the work)"
+  fi
+  if [[ "$kind" == build && -d "$worktree" && -n "$(git -C "$worktree" status --porcelain 2>/dev/null)" && $force == 0 ]]; then
+    die "$worktree has uncommitted changes (--force to discard)"
+  fi
+
+  local -a rmflags=()
+  [[ $force == 1 ]] && rmflags=(--force)
+  if ! herdr worktree remove --workspace "$ws" "${rmflags[@]}" >/dev/null 2>&1; then
+    [[ -d "$worktree" ]] && git -C "$path" worktree remove "${rmflags[@]}" "$worktree"
+  fi
+  git -C "$path" worktree prune
+  git -C "$path" branch -D "$branch" >/dev/null 2>&1 && info "deleted local branch $branch"
+  rm -rf "${JOBS_DIR:?}/$job"
+  ok "cleaned $job"
+}
+
+# ── health ───────────────────────────────────────────────────────────────────
+
+cmd_health() {
+  local fail=0
+  if [[ "${HERDR_ENV:-}" == 1 ]]; then ok "inside herdr ($HERDR_PANE_ID)"; else warn "not inside a herdr pane"; fail=1; fi
+  if gh auth status >/dev/null 2>&1; then ok "gh authenticated"; else warn "gh not authenticated"; fail=1; fi
+  local a
+  for a in "${AGENTS[@]}"; do
+    if command -v "$a" >/dev/null; then ok "$a on PATH"; else warn "$a not on PATH"; fi
+  done
+  local r
+  for r in "${!FACTORY_REPO_PATH[@]}"; do
+    if git -C "${FACTORY_REPO_PATH[$r]}" rev-parse --git-dir >/dev/null 2>&1; then ok "repo $r"; else warn "repo $r missing at ${FACTORY_REPO_PATH[$r]}"; fail=1; fi
+  done
+  if curl -sf -m 5 "$FACTORY_LOCAL_LLM_URL/health" >/dev/null; then
+    if llm_check; then ok "local model up at $FACTORY_LOCAL_LLM_URL (idle)"; else ok "local model up at $FACTORY_LOCAL_LLM_URL (busy)"; fi
+  else
+    warn "local model not answering at $FACTORY_LOCAL_LLM_URL"; fail=1
+  fi
+  return $fail
+}
+
+# ── main ─────────────────────────────────────────────────────────────────────
+
+mkdir -p "$JOBS_DIR"
+cmd="${1:-}"; shift || true
+case "$cmd" in
+  dispatch) cmd_dispatch "$@" ;;
+  brief) cmd_dispatch "$@" --dry-run ;;
+  review) cmd_review "$@" ;;
+  status | ls) cmd_status "$@" ;;
+  clean) cmd_clean "$@" ;;
+  health) cmd_health "$@" ;;
+  -h | --help | help | "") usage ;;
+  *) die "unknown command '$cmd' (factory --help)" ;;
+esac

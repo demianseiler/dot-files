@@ -1,0 +1,47 @@
+# factory configuration: sourced by ~/.local/bin/factory (bash).
+
+# ── Repositories ─────────────────────────────────────────────────────────────
+# Short name → checkout path. The short name is what you type: `factory dispatch station 2216`.
+declare -gA FACTORY_REPO_PATH=(
+  [station]="$HOME/Documents/projects/development/station"
+  [station-bot]="$HOME/Documents/projects/development/station-bot"
+)
+
+# Dependency install, run in a fresh worktree before the agent starts.
+declare -gA FACTORY_REPO_INSTALL=(
+  [station]="pnpm install --frozen-lockfile"
+  [station-bot]="npm ci"
+)
+
+# The gate: what must pass before a PR is opened. Goes into the brief verbatim.
+declare -gA FACTORY_REPO_GATE=(
+  [station]="pnpm lint && pnpm typecheck && pnpm test"
+  [station-bot]="npm run lint && npm run typecheck && npm test"
+)
+
+# Extra gate guidance, shown under the gate in the brief.
+declare -gA FACTORY_REPO_GATE_NOTES=(
+  [station]="If you touch backend endpoints, entities or migrations, also run the e2e suite. It shares one database with every other worktree, so always run it under the lock: \`flock /tmp/station-e2e.lock pnpm --filter backend test:e2e\` (needs \`docker-compose up -d database\` from the main checkout)."
+  [station-bot]="If you touch database code or migrations, also run \`flock /tmp/station-bot-integration.lock npm run test:integration\`."
+)
+
+# Untracked files copied from the main checkout into each worktree (relative paths).
+declare -gA FACTORY_REPO_COPY=(
+  [station]="backend/.env"
+  [station-bot]=".env"
+)
+
+# Naming is the same in every repo (station's convention):
+# branch feature/ISSUE-<n>, conventional-commit PR title, body starting "Closes #<n>".
+FACTORY_BRANCH_PATTERN="feature/ISSUE-{n}"
+
+# ── Agents ───────────────────────────────────────────────────────────────────
+# Arguments passed to each agent's CLI when it starts in its pane.
+declare -gA FACTORY_AGENT_ARGS=(
+  [codex]="--sandbox workspace-write --ask-for-approval on-request"
+  [pi]="--model local-llama/qwen3.8-27b"
+  [claude]="--permission-mode auto"
+)
+
+# The local model behind Pi. Checked before every Pi dispatch.
+FACTORY_LOCAL_LLM_URL="http://192.168.86.20:18080"
