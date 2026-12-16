@@ -333,9 +333,18 @@ tick() {
           notify "factory: $job blocked" "${marker#FACTORY: BLOCKED }" request
           job_set "$job" blocked_notified "$marker"
         fi
-        [[ "$marker" =~ ^FACTORY:\ PR\ https:// ]] || continue
-        url="$(grep -oE 'https://github.com/[^ ]+/pull/[0-9]+' <<<"$marker" | head -n1)"
-        pr="${url##*/}"
+        pr=""
+        if [[ "$marker" =~ ^FACTORY:\ PR\ https:// ]]; then
+          url="$(grep -oE 'https://github.com/[^ ]+/pull/[0-9]+' <<<"$marker" | head -n1)"
+          pr="${url##*/}"
+        else
+          # Agents can lose the marker instruction when they compact; an idle builder
+          # whose branch has an open PR has finished building all the same.
+          case "$(pane_status "$pane")" in idle | done) ;; *) continue ;; esac
+          pr="$(gh pr list -R "$(jq -r .pr_repo "$f")" --head "$(jq -r .branch "$f")" --state open \
+            --json number -q '.[0].number // empty' 2>/dev/null)"
+          [[ -n "$pr" ]] || continue
+        fi
         if [[ ! "$pr" =~ ^[0-9]+$ ]]; then
           pr="$(gh pr list -R "$(jq -r .pr_repo "$f")" --head "$(jq -r .branch "$f")" --json number -q '.[0].number' 2>/dev/null)"
         fi
