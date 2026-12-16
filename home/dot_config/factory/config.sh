@@ -38,7 +38,9 @@ FACTORY_BRANCH_PATTERN="feature/ISSUE-{n}"
 # ── Agents ───────────────────────────────────────────────────────────────────
 # Arguments passed to each agent's CLI when it starts in its pane.
 declare -gA FACTORY_AGENT_ARGS=(
-  [codex]="--sandbox workspace-write --ask-for-approval on-request"
+  # Writes stay confined to the worktree; network on so tests (sockets, Redis, Postgres),
+  # git push and gh work without a prompt each time (owner's decision, 2026-12-16).
+  [codex]="--sandbox workspace-write --ask-for-approval on-request -c sandbox_workspace_write.network_access=true"
   [pi]="--model local-llama/qwen3.8-27b"
   [claude]="--permission-mode auto"
 )
