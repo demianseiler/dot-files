@@ -317,8 +317,13 @@ job_set() { # job_set <job> <key> <value>
   tmp="$(mktemp)"; jq --arg k "$2" --arg v "$3" '.[$k] = $v' "$f" >"$tmp" && mv "$tmp" "$f"
 }
 
-notify() { # notify <title> <body> <done|request>
-  herdr notification show "$1" --body "$2" --sound "$3" >/dev/null 2>&1 || true
+notify() { # notify <title> <body> <done|request|ready>
+  if [[ "$3" == ready && -f "${FACTORY_READY_SOUND:-}" ]]; then
+    herdr notification show "$1" --body "$2" --sound none >/dev/null 2>&1 || true
+    (timeout 10 pw-play "$FACTORY_READY_SOUND" || timeout 10 paplay "$FACTORY_READY_SOUND") >/dev/null 2>&1 &
+  else
+    herdr notification show "$1" --body "$2" --sound "${3/ready/done}" >/dev/null 2>&1 || true
+  fi
   info "$1: $2"
 }
 
@@ -443,7 +448,7 @@ tick() {
         failed="$(jq -r '[.[] | select(.bucket == "fail" or .bucket == "cancel") | .name] | join(", ")' <<<"$checks")"
         if [[ -z "$failed" ]]; then
           job_set "$job" phase ready
-          notify "PR ready to merge" "$job: #$pr reviewed ($(jq -r '.review_findings // 0' "$f") findings fixed), CI green" done
+          notify "PR ready to merge" "$job: #$pr reviewed ($(jq -r '.review_findings // 0' "$f") findings fixed), CI green" ready
         elif [[ "$(jq -r '.ci_round // 0' "$f")" == 0 ]]; then
           job_set "$job" ci_round 1
           send_builder "$job" "$d" "CI failures" "CI failed on your PR #$pr: $failed. For each failed check, read its log (gh pr checks $pr --repo $pr_repo, then gh run view <run-id> --repo $pr_repo --log-failed). If your change caused it, fix it, re-run the gate, commit and push. If it did not (infrastructure such as a rate limit or a runner problem, or a failure that also happens on main, such as a new advisory in an audit), do not change unrelated code: re-run the failed jobs once with gh run rerun <run-id> --repo $pr_repo --failed when it is infrastructure. Then add a 'CI' section to the PR body (gh pr edit) naming each failed check, its cause and what you did. Do not merge. End with exactly one line: FACTORY: READY <pr url>" ||

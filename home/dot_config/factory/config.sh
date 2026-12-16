@@ -56,5 +56,8 @@ declare -gA FACTORY_REVIEWER=(
   [claude]=codex
 )
 
+# Played with the "PR ready to merge" popup, so it stands apart from herdr's own sounds.
+FACTORY_READY_SOUND="/usr/share/sounds/freedesktop/stereo/complete.oga"
+
 # The local model behind Pi. Checked before every Pi dispatch.
 FACTORY_LOCAL_LLM_URL="http://192.168.86.20:18080"
