@@ -45,5 +45,5 @@ If something fails that your change did not cause, say so in the PR with the out
 4. End your last message with exactly one of these lines, on its own:
    - `FACTORY: PR <url>`
    - `FACTORY: BLOCKED <one-line reason>` (and the question for the owner above it)
-5. Then wait. Another agent reviews the PR, and you will be sent its findings to address. The job ends when you report `FACTORY: READY <url>` after that; the owner merges.
+5. Then wait. Another agent reviews the PR, and you will be sent its findings to address. After that, CI is checked, and you will be sent any failures to investigate. The job ends when the PR is reviewed and CI is green or its failures are explained in the PR; the owner merges. Don't watch CI yourself; you will be told.
 {{AGENT_NOTES}}

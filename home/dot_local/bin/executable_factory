@@ -315,24 +315,50 @@ notify() { # notify <title> <body> <done|request>
   info "$1: $2"
 }
 
+pr_head() { gh pr view "$2" -R "$1" --json headRefOid -q .headRefOid 2>/dev/null; }
+
+# Send the builder a follow-up (findings, CI failures). Holds it while Pi's model is down.
+# Remembers the builder's last marker and the PR head, so the reply can be told from old output.
+send_builder() { # send_builder <job> <jobdir> <what> <prompt>
+  local job="$1" f="$2/job.json" what="$3" prompt="$4"
+  if [[ "$(jq -r .agent "$f")" == pi ]] && ! curl -sf -m 5 "$FACTORY_LOCAL_LLM_URL/health" >/dev/null; then
+    if [[ "$(jq -r '.waiting_llm // ""' "$f")" != yes ]]; then
+      notify "factory: $job waiting" "$what ready, but the local model is not answering" request
+      job_set "$job" waiting_llm yes
+    fi
+    return 1
+  fi
+  job_set "$job" waiting_llm ""
+  job_set "$job" sent_marker "$(pane_marker "$(jq -r .pane_id "$f")")"
+  job_set "$job" sent_head "$(pr_head "$(jq -r .pr_repo "$f")" "$(jq -r .pr "$f")")"
+  job_set "$job" sent_at "$(date +%s)"
+  herdr agent prompt "$(jq -r .name "$f")" "$prompt" >/dev/null || return 1
+  job_set "$job" phase fixing
+  info "$job: $what sent to $(jq -r .name "$f")"
+}
+
+enter_ci() { job_set "$1" phase ci; job_set "$1" ci_since "$(date +%s)"; }
+
 # One pass over the build jobs, moving each a step along:
-#   building  --(FACTORY: PR)-->  reviewing  --(REVIEW 0)-->  ready
-#                                     \--(REVIEW n)-->  fixing  --(FACTORY: READY)-->  ready
+#   building --(PR)--> reviewing --(0 findings)--> ci
+#                          \--(n findings)--> fixing --(READY)--> ci
+#   ci --(green)--> ready      ci --(failures, first time)--> fixing --(READY)--> ci
+#   ci --(failures again)--> ready, with the failures named (the builder explains them in the PR)
 tick() {
   shopt -s nullglob
-  local d f job phase pane marker url pr reviewer rjob rf n builder_name
+  local d f job phase pane marker url pr reviewer rjob rf n pr_repo checks pending failed
   for d in "$JOBS_DIR"/*/; do
     f="$d/job.json"; [[ -f "$f" ]] || continue
     [[ "$(jq -r .kind "$f")" == build ]] || continue
     job="$(jq -r .job "$f")"; phase="$(jq -r '.phase // "building"' "$f")"
-    pane="$(jq -r .pane_id "$f")"; builder_name="$(jq -r .name "$f")"
+    pane="$(jq -r .pane_id "$f")"; pr_repo="$(jq -r .pr_repo "$f")"
     marker="$(pane_marker "$pane")"
+    if [[ "$marker" == "FACTORY: BLOCKED"* && "$(jq -r '.blocked_notified // ""' "$f")" != "$marker" ]]; then
+      notify "factory: $job blocked" "${marker#FACTORY: BLOCKED }" request
+      job_set "$job" blocked_notified "$marker"
+    fi
     case "$phase" in
       building)
-        if [[ "$marker" == "FACTORY: BLOCKED"* && "$(jq -r '.blocked_notified // ""' "$f")" != "$marker" ]]; then
-          notify "factory: $job blocked" "${marker#FACTORY: BLOCKED }" request
-          job_set "$job" blocked_notified "$marker"
-        fi
         pr=""
         if [[ "$marker" =~ ^FACTORY:\ PR\ https:// ]]; then
           url="$(grep -oE 'https://github.com/[^ ]+/pull/[0-9]+' <<<"$marker" | head -n1)"
@@ -341,12 +367,9 @@ tick() {
           # Agents can lose the marker instruction when they compact; an idle builder
           # whose branch has an open PR has finished building all the same.
           case "$(pane_status "$pane")" in idle | done) ;; *) continue ;; esac
-          pr="$(gh pr list -R "$(jq -r .pr_repo "$f")" --head "$(jq -r .branch "$f")" --state open \
+          pr="$(gh pr list -R "$pr_repo" --head "$(jq -r .branch "$f")" --state open \
             --json number -q '.[0].number // empty' 2>/dev/null)"
           [[ -n "$pr" ]] || continue
-        fi
-        if [[ ! "$pr" =~ ^[0-9]+$ ]]; then
-          pr="$(gh pr list -R "$(jq -r .pr_repo "$f")" --head "$(jq -r .branch "$f")" --json number -q '.[0].number' 2>/dev/null)"
         fi
         [[ "$pr" =~ ^[0-9]+$ ]] || { warn "$job reported a PR but none was found yet"; continue; }
         reviewer="${FACTORY_REVIEWER[$(jq -r .agent "$f")]:-claude}"
@@ -364,32 +387,45 @@ tick() {
         [[ "$marker" == "FACTORY: REVIEW"* ]] || continue
         n="$(grep -oE '[0-9]+' <<<"$marker" | head -n1)"
         [[ -f "$(jq -r .findings "$rf")" ]] && cp "$(jq -r .findings "$rf")" "$d/findings.md"
+        job_set "$job" review_findings "${n:-0}"
         if [[ "${n:-0}" == 0 ]]; then
-          job_set "$job" phase ready
-          notify "PR ready to merge" "$job: #$(jq -r .pr "$f") reviewed, no findings" done
+          info "$job: review found nothing; checking CI"
+          enter_ci "$job"
         else
           [[ -f "$d/findings.md" ]] || { warn "$job: review reported $n findings but wrote no file"; continue; }
-          # Pi runs on the local model: hold the findings while its server is down (e.g. a rebuild).
-          if [[ "$(jq -r .agent "$f")" == pi ]] && ! curl -sf -m 5 "$FACTORY_LOCAL_LLM_URL/health" >/dev/null; then
-            if [[ "$(jq -r '.waiting_llm // ""' "$f")" != yes ]]; then
-              notify "factory: $job waiting" "findings are ready, but the local model is not answering" request
-              job_set "$job" waiting_llm yes
-            fi
-            continue
-          fi
-          job_set "$job" waiting_llm ""
-          herdr agent prompt "$builder_name" "A code review of your PR found $n issue(s). They are in $d/findings.md. Fix every finding that is a real problem, with tests where it applies; if you disagree with one, keep the code and say why. Re-run the gate, commit, and push to the same branch. Then add a 'Review' section to the PR body (gh pr edit) listing each finding and what you did about it. Do not merge. End with exactly one line: FACTORY: READY <pr url>" >/dev/null &&
-            job_set "$job" phase fixing && info "$job: $n findings sent to $builder_name"
+          send_builder "$job" "$d" "$n review findings" "A code review of your PR found $n issue(s). They are in $d/findings.md. Fix every finding that is a real problem, with tests where it applies; if you disagree with one, keep the code and say why. Re-run the gate, commit, and push to the same branch. Then add a 'Review' section to the PR body (gh pr edit) listing each finding and what you did about it. Do not merge. End with exactly one line: FACTORY: READY <pr url>" || true
         fi
         ;;
       fixing)
-        # Needs a real URL: the fix prompt itself shows "FACTORY: READY <pr url>" in the pane.
-        if [[ "$marker" =~ ^FACTORY:\ READY\ https:// ]]; then
+        # A reply counts only if it is new: a READY line with a real URL that was not there
+        # when the follow-up was sent (the prompt itself shows "FACTORY: READY <pr url>"),
+        # or, for a builder that lost the instruction, an idle builder with a new PR head.
+        if [[ "$marker" =~ ^FACTORY:\ READY\ https:// && "$marker" != "$(jq -r '.sent_marker // ""' "$f")" ]] ||
+          { [[ "$(pane_status "$pane")" =~ ^(idle|done)$ ]] &&
+            [[ "$(pr_head "$pr_repo" "$(jq -r .pr "$f")")" != "$(jq -r '.sent_head // ""' "$f")" ]] &&
+            (($(date +%s) - $(jq -r '.sent_at // 0' "$f") > 120)); }; then
+          info "$job: builder reports ready; checking CI"
+          enter_ci "$job"
+        fi
+        ;;
+      ci)
+        # Give a fresh push time to register its checks before reading them.
+        (($(date +%s) - $(jq -r '.ci_since // 0' "$f") > 120)) || continue
+        pr="$(jq -r .pr "$f")"
+        checks="$(gh pr checks "$pr" -R "$pr_repo" --json name,bucket 2>/dev/null || echo '[]')"
+        pending="$(jq '[.[] | select(.bucket == "pending")] | length' <<<"$checks")"
+        ((pending == 0)) || continue
+        failed="$(jq -r '[.[] | select(.bucket == "fail" or .bucket == "cancel") | .name] | join(", ")' <<<"$checks")"
+        if [[ -z "$failed" ]]; then
           job_set "$job" phase ready
-          notify "PR ready to merge" "$job: #$(jq -r .pr "$f") reviewed and fixed" done
-        elif [[ "$marker" == "FACTORY: BLOCKED"* && "$(jq -r '.blocked_notified // ""' "$f")" != "$marker" ]]; then
-          notify "factory: $job blocked" "${marker#FACTORY: BLOCKED }" request
-          job_set "$job" blocked_notified "$marker"
+          notify "PR ready to merge" "$job: #$pr reviewed ($(jq -r '.review_findings // 0' "$f") findings fixed), CI green" done
+        elif [[ "$(jq -r '.ci_round // 0' "$f")" == 0 ]]; then
+          job_set "$job" ci_round 1
+          send_builder "$job" "$d" "CI failures" "CI failed on your PR #$pr: $failed. For each failed check, read its log (gh pr checks $pr --repo $pr_repo, then gh run view <run-id> --repo $pr_repo --log-failed). If your change caused it, fix it, re-run the gate, commit and push. If it did not (infrastructure such as a rate limit or a runner problem, or a failure that also happens on main, such as a new advisory in an audit), do not change unrelated code: re-run the failed jobs once with gh run rerun <run-id> --repo $pr_repo --failed when it is infrastructure. Then add a 'CI' section to the PR body (gh pr edit) naming each failed check, its cause and what you did. Do not merge. End with exactly one line: FACTORY: READY <pr url>" ||
+            job_set "$job" ci_round 0
+        else
+          job_set "$job" phase ready
+          notify "PR ready, CI failing" "$job: #$pr still fails $failed; the cause is in the PR's CI section" request
         fi
         ;;
     esac
@@ -461,7 +497,8 @@ cmd_status() {
       stage="$(job_stage "$(jq -r .worktree "$f")")"
       case "$(jq -r '.phase // "building"' "$f")" in
         reviewing) stage="in review" ;;
-        fixing) stage="fixing findings" ;;
+        fixing) stage="$([[ "$(jq -r '.ci_round // 0' "$f")" == 1 ]] && echo "fixing CI" || echo "fixing findings")" ;;
+        ci) stage="waiting on CI" ;;
         ready) stage="READY to merge" ;;
         *) [[ "$prinfo" == "#"* ]] && stage="PR open" ;;
       esac
