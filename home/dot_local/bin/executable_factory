@@ -100,11 +100,20 @@ start_agent() { # start_agent <name> <kind> <pane> <brief-path> <prompt>
     sleep 3
   done
   ok "$kind started as '$name' in $pane"
-  if herdr agent prompt "$name" "$prompt" --wait --until working --until blocked --timeout 30000 >/dev/null; then
-    ok "brief submitted; $name is working"
-  else
-    warn "brief submitted but no activity seen yet; check with: herdr agent read $name"
-  fi
+  # A startup banner (e.g. Pi's "update available") can swallow the first prompt. Resend only
+  # when herdr saw no activity at all and the agent is still idle, so a prompt never lands twice.
+  local out code
+  for try in 1 2 3; do
+    if out="$(herdr agent prompt "$name" "$prompt" --wait --until working --until blocked --timeout 30000 2>&1)"; then
+      ok "brief submitted; $name is working"
+      return 0
+    fi
+    code="$(jq -r '.error.code // empty' <<<"$out" 2>/dev/null || true)"
+    [[ "$code" == agent_prompt_stalled && "$(pane_status "$pane")" == idle ]] || break
+    info "no response to the brief yet (attempt $try); resending"
+    sleep 5
+  done
+  warn "brief submitted but no activity seen; check with: herdr agent read $name"
 }
 
 # ── dispatch ─────────────────────────────────────────────────────────────────
