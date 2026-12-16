@@ -5,6 +5,7 @@
 #   factory review   <repo> <pr>    --agent codex|pi|claude [--force]
 #   factory brief    <repo> <issue> --agent ...   (print the brief only, create nothing)
 #   factory status
+#   factory watch    [--interval <seconds>]   (run the review loop: PR → review → fixes → ready)
 #   factory clean    <job> [--force]
 #   factory health
 #
@@ -68,7 +69,7 @@ pane_status() {
 
 pane_marker() {
   herdr pane read "$1" --source recent-unwrapped --lines 400 2>/dev/null |
-    grep -oE 'FACTORY: (PR|BLOCKED|REVIEW)[^[:cntrl:]]*' | tail -n1 || true
+    grep -oE 'FACTORY: (PR|BLOCKED|REVIEW|READY)[^[:cntrl:]]*' | tail -n1 || true
 }
 
 llm_check() {
@@ -260,11 +261,11 @@ cmd_review() {
   head="$(jq -r .headRefName <<<"$j")"; title="$(jq -r .title <<<"$j")"; url="$(jq -r .url <<<"$j")"
 
   # No model reviews its own work.
-  local d builder=""
+  local d builder="" build_job=""
   for d in "$JOBS_DIR"/*/; do
     [[ -f "$d/job.json" ]] || continue
     if [[ "$(jq -r .branch "$d/job.json")" == "$head" && "$(jq -r .kind "$d/job.json")" == build ]]; then
-      builder="$(jq -r .agent "$d/job.json")"
+      builder="$(jq -r .agent "$d/job.json")"; build_job="$(jq -r .job "$d/job.json")"
     fi
   done
   [[ "$builder" != "$agent" || $force == 1 ]] || die "$agent built this PR; pick a different reviewer (--force to override)"
@@ -286,17 +287,106 @@ cmd_review() {
 
   local jobdir="$JOBS_DIR/$job"
   mkdir -p "$jobdir"
-  local -A v=([PR_REPO]="$pr_repo" [PR]="$pr" [PR_TITLE]="$title" [PR_URL]="$url" [WORKTREE]="$worktree")
+  # Inside the review worktree, so sandboxed reviewers (Codex) can write it.
+  local findings="$worktree/REVIEW-FINDINGS.md"
+  echo "REVIEW-FINDINGS.md" >>"$(git -C "$worktree" rev-parse --git-common-dir)/info/exclude"
+  local -A v=([PR_REPO]="$pr_repo" [PR]="$pr" [PR_TITLE]="$title" [PR_URL]="$url" [WORKTREE]="$worktree" [FINDINGS]="$findings")
   render "$CONFIG_DIR/review.md" v >"$jobdir/brief.md"
   jq -n --arg job "$job" --arg repo "$repo" --arg pr "$pr" --arg pr_repo "$pr_repo" --arg title "$title" \
     --arg agent "$agent" --arg name "$name" --arg branch "$branch" --arg worktree "$worktree" --arg ws "$ws" \
-    --arg pane "$pane" --arg at "$(date -Iseconds)" \
+    --arg pane "$pane" --arg at "$(date -Iseconds)" --arg build_job "$build_job" --arg findings "$findings" \
     '{job:$job,kind:"review",repo:$repo,pr:$pr,pr_repo:$pr_repo,title:$title,agent:$agent,name:$name,branch:$branch,
-      worktree:$worktree,workspace_id:$ws,pane_id:$pane,created_at:$at}' >"$jobdir/job.json"
+      worktree:$worktree,workspace_id:$ws,pane_id:$pane,created_at:$at,build_job:$build_job,findings:$findings}' >"$jobdir/job.json"
 
   start_agent "$name" "$agent" "$pane" "$jobdir/brief.md" \
     "Your review brief is in the file $jobdir/brief.md. Read it in full, then do the review it describes. Do not change code, push, or comment on the PR."
   ok "review of $pr_repo#$pr → $agent"
+}
+
+# ── watch: PR → review → fixes → ready ──────────────────────────────────────
+
+job_set() { # job_set <job> <key> <value>
+  local f="$JOBS_DIR/$1/job.json" tmp
+  tmp="$(mktemp)"; jq --arg k "$2" --arg v "$3" '.[$k] = $v' "$f" >"$tmp" && mv "$tmp" "$f"
+}
+
+notify() { # notify <title> <body> <done|request>
+  herdr notification show "$1" --body "$2" --sound "$3" >/dev/null 2>&1 || true
+  info "$1: $2"
+}
+
+# One pass over the build jobs, moving each a step along:
+#   building  --(FACTORY: PR)-->  reviewing  --(REVIEW 0)-->  ready
+#                                     \--(REVIEW n)-->  fixing  --(FACTORY: READY)-->  ready
+tick() {
+  shopt -s nullglob
+  local d f job phase pane marker url pr reviewer rjob rf n builder_name
+  for d in "$JOBS_DIR"/*/; do
+    f="$d/job.json"; [[ -f "$f" ]] || continue
+    [[ "$(jq -r .kind "$f")" == build ]] || continue
+    job="$(jq -r .job "$f")"; phase="$(jq -r '.phase // "building"' "$f")"
+    pane="$(jq -r .pane_id "$f")"; builder_name="$(jq -r .name "$f")"
+    marker="$(pane_marker "$pane")"
+    case "$phase" in
+      building)
+        if [[ "$marker" == "FACTORY: BLOCKED"* && "$(jq -r '.blocked_notified // ""' "$f")" != "$marker" ]]; then
+          notify "factory: $job blocked" "${marker#FACTORY: BLOCKED }" request
+          job_set "$job" blocked_notified "$marker"
+        fi
+        [[ "$marker" =~ ^FACTORY:\ PR\ https:// ]] || continue
+        url="$(grep -oE 'https://github.com/[^ ]+/pull/[0-9]+' <<<"$marker" | head -n1)"
+        pr="${url##*/}"
+        if [[ ! "$pr" =~ ^[0-9]+$ ]]; then
+          pr="$(gh pr list -R "$(jq -r .pr_repo "$f")" --head "$(jq -r .branch "$f")" --json number -q '.[0].number' 2>/dev/null)"
+        fi
+        [[ "$pr" =~ ^[0-9]+$ ]] || { warn "$job reported a PR but none was found yet"; continue; }
+        reviewer="${FACTORY_REVIEWER[$(jq -r .agent "$f")]:-claude}"
+        info "$job opened PR #$pr; starting review by $reviewer"
+        if (cmd_review "$(jq -r .repo "$f")" "$pr" --agent "$reviewer"); then
+          job_set "$job" pr "$pr"; job_set "$job" review_job "$(jq -r .repo "$f")-pr$pr"; job_set "$job" phase reviewing
+        else
+          warn "could not start the review of $job's PR #$pr; will retry"
+        fi
+        ;;
+      reviewing)
+        rjob="$(jq -r .review_job "$f")"; rf="$JOBS_DIR/$rjob/job.json"
+        [[ -f "$rf" ]] || { warn "$job: review job $rjob is missing"; continue; }
+        marker="$(pane_marker "$(jq -r .pane_id "$rf")")"
+        [[ "$marker" == "FACTORY: REVIEW"* ]] || continue
+        n="$(grep -oE '[0-9]+' <<<"$marker" | head -n1)"
+        [[ -f "$(jq -r .findings "$rf")" ]] && cp "$(jq -r .findings "$rf")" "$d/findings.md"
+        if [[ "${n:-0}" == 0 ]]; then
+          job_set "$job" phase ready
+          notify "PR ready to merge" "$job: #$(jq -r .pr "$f") reviewed, no findings" done
+        else
+          [[ -f "$d/findings.md" ]] || { warn "$job: review reported $n findings but wrote no file"; continue; }
+          herdr agent prompt "$builder_name" "A code review of your PR found $n issue(s). They are in $d/findings.md. Fix every finding that is a real problem, with tests where it applies; if you disagree with one, keep the code and say why. Re-run the gate, commit, and push to the same branch. Then add a 'Review' section to the PR body (gh pr edit) listing each finding and what you did about it. Do not merge. End with exactly one line: FACTORY: READY <pr url>" >/dev/null &&
+            job_set "$job" phase fixing && info "$job: $n findings sent to $builder_name"
+        fi
+        ;;
+      fixing)
+        # Needs a real URL: the fix prompt itself shows "FACTORY: READY <pr url>" in the pane.
+        if [[ "$marker" =~ ^FACTORY:\ READY\ https:// ]]; then
+          job_set "$job" phase ready
+          notify "PR ready to merge" "$job: #$(jq -r .pr "$f") reviewed and fixed" done
+        elif [[ "$marker" == "FACTORY: BLOCKED"* && "$(jq -r '.blocked_notified // ""' "$f")" != "$marker" ]]; then
+          notify "factory: $job blocked" "${marker#FACTORY: BLOCKED }" request
+          job_set "$job" blocked_notified "$marker"
+        fi
+        ;;
+    esac
+  done
+}
+
+cmd_watch() {
+  local interval=60
+  [[ "${1:-}" == --interval ]] && interval="$2"
+  need_herdr
+  info "watching jobs every ${interval}s (Ctrl+C to stop)"
+  while true; do
+    tick || warn "tick failed; continuing"
+    sleep "$interval"
+  done
 }
 
 # ── status ───────────────────────────────────────────────────────────────────
@@ -351,7 +441,12 @@ cmd_status() {
       prinfo="$(gh pr list -R "$pr_repo" --head "$branch" --state all --json number,state \
         -q '.[0] | if . then "#\(.number) \(.state)" else "-" end' 2>/dev/null || echo "?")"
       stage="$(job_stage "$(jq -r .worktree "$f")")"
-      [[ "$prinfo" == "#"* ]] && stage="PR open"
+      case "$(jq -r '.phase // "building"' "$f")" in
+        reviewing) stage="in review" ;;
+        fixing) stage="fixing findings" ;;
+        ready) stage="READY to merge" ;;
+        *) [[ "$prinfo" == "#"* ]] && stage="PR open" ;;
+      esac
     fi
     marker="$(pane_marker "$pane")"
     # shellcheck disable=SC2059
@@ -393,8 +488,13 @@ cmd_clean() {
   fi
   git -C "$path" worktree prune
   git -C "$path" branch -D "$branch" >/dev/null 2>&1 && info "deleted local branch $branch"
+  local review_job
+  review_job="$(jq -r '.review_job // empty' "$f")"
   rm -rf "${JOBS_DIR:?}/$job"
   ok "cleaned $job"
+  if [[ -n "$review_job" && -f "$JOBS_DIR/$review_job/job.json" ]]; then
+    cmd_clean "$review_job" --force
+  fi
 }
 
 # ── health ───────────────────────────────────────────────────────────────────
@@ -429,6 +529,8 @@ case "$cmd" in
   review) cmd_review "$@" ;;
   status | ls) cmd_status "$@" ;;
   clean) cmd_clean "$@" ;;
+  watch) cmd_watch "$@" ;;
+  tick) need_herdr; tick ;;
   health) cmd_health "$@" ;;
   -h | --help | help | "") usage ;;
   *) die "unknown command '$cmd' (factory --help)" ;;

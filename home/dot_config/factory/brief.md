@@ -45,4 +45,5 @@ If something fails that your change did not cause, say so in the PR with the out
 4. End your last message with exactly one of these lines, on its own:
    - `FACTORY: PR <url>`
    - `FACTORY: BLOCKED <one-line reason>` (and the question for the owner above it)
+5. Then wait. Another agent reviews the PR, and you will be sent its findings to address. The job ends when you report `FACTORY: READY <url>` after that; the owner merges.
 {{AGENT_NOTES}}

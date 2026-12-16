@@ -43,5 +43,14 @@ declare -gA FACTORY_AGENT_ARGS=(
   [claude]="--permission-mode auto"
 )
 
+# Who reviews whose PR (never the builder itself). `factory watch` starts the review
+# when the builder reports its PR, hands the findings back to the builder, and stops
+# once the builder reports READY. The owner merges.
+declare -gA FACTORY_REVIEWER=(
+  [codex]=claude
+  [pi]=claude
+  [claude]=codex
+)
+
 # The local model behind Pi. Checked before every Pi dispatch.
 FACTORY_LOCAL_LLM_URL="http://192.168.86.20:18080"

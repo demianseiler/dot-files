@@ -110,12 +110,14 @@ factory brief    station 2216 --agent pi         # print the brief, create nothi
 factory dispatch station 2216 --agent pi         # worktree + install + agent + brief
 factory dispatch station-bot 2218 --issue-repo station --agent claude   # ticket lives in another repo
 factory review   station 2230 --agent codex      # a second agent reviews a PR, findings stay in its pane
-factory status                                   # every job: agent state, PR, last report
+factory status                                   # every job: agent state, progress, context, PR, last report
+factory watch                                    # loop: PR → review by another agent → builder fixes → ready
 factory clean    station-2216                    # after merge: remove worktree, branch and job
 ```
 
 - Config: `~/.config/factory/config.sh` (repo paths, install and gate commands, agent arguments, local model URL). The brief and review templates sit beside it, plus `agent-<name>.md` for notes appended to one agent's briefs.
 - Job state: `~/.local/state/factory/jobs/<job>/` (`job.json`, `brief.md`, `install.log`).
 - Naming for new work in every repo: branch `feature/ISSUE-<n>`, conventional-commit PR title, body starting `Closes #<n>` (`Part of <owner/repo>#<n>` across repos).
+- Pipeline: `factory watch` takes each job from PR to review (reviewer per `FACTORY_REVIEWER`: Pi and Codex are reviewed by Claude, Claude by Codex) to fixes, then stops and plays a sound when the PR is ready. The owner merges.
 - Guards: one Pi job at a time (the local server has one slot), and an agent never reviews a PR it built. Agents never merge.
 - Station e2e runs share one database, so the brief tells agents to run them under `flock /tmp/station-e2e.lock`.
