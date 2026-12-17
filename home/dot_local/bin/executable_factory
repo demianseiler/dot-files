@@ -244,6 +244,7 @@ cmd_dispatch() {
 
   start_agent "$name" "$agent" "$pane" "$jobdir/brief.md" \
     "Your task brief is in the file $jobdir/brief.md. Read it in full, then carry out the task from start to finish. The brief is the whole task."
+  board_move "$job" "In Progress"
   ok "dispatched $job → $agent. Watch it in herdr workspace '#$issue …' or run: factory status"
 }
 
@@ -366,6 +367,29 @@ enter_ci() { job_set "$1" phase ci; job_set "$1" ci_since "$(date +%s)"; }
 #                          \--(n findings)--> fixing --(READY)--> ci
 #   ci --(green)--> ready      ci --(failures, first time)--> fixing --(READY)--> ci
 #   ci --(failures again)--> ready, with the failures named (the builder explains them in the PR)
+# Keep the ticket's project-board status current (station's AGENTS.md): In Progress when
+# work starts, In Review when its PR opens. Completion is the owner's (merging closes it).
+# A board without the named status (station-bot's has no In Review) is left as it is.
+board_move() { # board_move <job> <status name>
+  local job="$1" status="$2" f="$JOBS_DIR/$1/job.json" spec owner num url item fields pid fid opt
+  spec="${FACTORY_BOARD[$(jq -r .repo "$f")]:-}"; [[ -n "$spec" ]] || return 0
+  [[ "$(jq -r '.board_status // ""' "$f")" == "$status" ]] && return 0
+  owner="${spec%/*}"; num="${spec#*/}"
+  url="https://github.com/$(jq -r .issue_repo "$f")/issues/$(jq -r .issue "$f")"
+  item="$(gh project item-add "$num" --owner "$owner" --url "$url" --format json -q .id 2>/dev/null)" ||
+    { warn "$job: could not add $url to board $spec"; return 0; }
+  fields="$(gh project field-list "$num" --owner "$owner" --format json 2>/dev/null)" || return 0
+  fid="$(jq -r '.fields[] | select(.name == "Status") | .id' <<<"$fields")"
+  opt="$(jq -r --arg s "$status" '.fields[] | select(.name == "Status") | .options[] | select(.name == $s) | .id' <<<"$fields")"
+  [[ -n "$opt" ]] || { job_set "$job" board_status "$status"; return 0; }
+  pid="$(gh project view "$num" --owner "$owner" --format json -q .id 2>/dev/null)" || return 0
+  if gh project item-edit --id "$item" --project-id "$pid" --field-id "$fid" --single-select-option-id "$opt" >/dev/null 2>&1; then
+    job_set "$job" board_status "$status"; info "$job: board → $status"
+  else
+    warn "$job: could not set board status $status"
+  fi
+}
+
 # A builder that goes FACTORY_STALL_MINUTES without a new commit is stalled: tell the owner
 # once per stall. The clock restarts on a new commit, on a prompt sent to the builder
 # (findings, CI), and on dispatch or reassign. Building and fixing phases only.
@@ -439,6 +463,7 @@ tick() {
           [[ -n "$pr" ]] || continue
         fi
         [[ "$pr" =~ ^[0-9]+$ ]] || { warn "$job reported a PR but none was found yet"; continue; }
+        board_move "$job" "In Review"
         if (( $(jq -r '.review_after // 0' "$f") > $(date +%s) )); then
           if [[ "$(jq -r '.review_hold_notified // ""' "$f")" != yes ]]; then
             notify "factory: $job PR #$pr open" "review held until $(date -d "@$(jq -r .review_after "$f")" +%H:%M)" done
@@ -562,6 +587,7 @@ cmd_reassign() {
   local prompt="Your task brief is in the file $JOBS_DIR/$job/brief.md. Another agent ($old) started this task in this worktree and stopped before finishing; its work is here, committed and uncommitted (see git log origin/main..HEAD, git status and git diff). Read the brief in full, check that work against it, then finish the task from start to finish. The brief is the whole task."
   [[ -n "$note" ]] && prompt+=" Owner's note: $note"
   start_agent "$name" "$agent" "$pane" "$JOBS_DIR/$job/brief.md" "$prompt"
+  job_set "$job" board_status ""; board_move "$job" "In Progress"
   ok "reassigned $job: $old → $agent${reviewer:+ (reviewer $reviewer)}${after:+, review held until $after}"
 }
 

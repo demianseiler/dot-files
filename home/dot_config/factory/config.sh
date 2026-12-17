@@ -35,6 +35,13 @@ declare -gA FACTORY_REPO_COPY=(
 # branch feature/ISSUE-<n>, conventional-commit PR title, body starting "Closes #<n>".
 FACTORY_BRANCH_PATTERN="feature/ISSUE-{n}"
 
+# Project board per repo, as owner/number: dispatch moves the ticket to In Progress and its
+# PR to In Review. Leave a repo out to skip it.
+declare -gA FACTORY_BOARD=(
+  [station]="Presstronic/6"
+  [station-bot]="Presstronic/1"
+)
+
 # ── Agents ───────────────────────────────────────────────────────────────────
 # Arguments passed to each agent's CLI when it starts in its pane.
 declare -gA FACTORY_AGENT_ARGS=(
