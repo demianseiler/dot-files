@@ -56,6 +56,12 @@ declare -gA FACTORY_AGENT_ARGS=(
   [claude]="--permission-mode auto"
 )
 
+# Token use (owner, 2026-12-17). Claude builders run on Sonnet; use --model opus for
+# cross-repo, security and design work. Reviewers keep their CLI's default model.
+FACTORY_CLAUDE_BUILD_MODEL="sonnet"
+# Claude builders at work at once (building or fixing, not paused); 0 = no limit.
+FACTORY_MAX_CLAUDE_BUILDERS=2
+
 # Who reviews whose PR (never the builder itself). `factory watch` starts the review
 # when the builder reports its PR, hands the findings back to the builder, and stops
 # once the builder reports READY. The owner merges.

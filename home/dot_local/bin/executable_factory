@@ -94,10 +94,32 @@ pi_busy_job() {
   return 1
 }
 
+# The model a builder runs on: --model, else the configured default for Claude.
+build_model() { # build_model <agent> <--model value>
+  [[ -z "$2" || "$1" != pi ]] || die "--model is not for pi; its model is set in config.sh"
+  if [[ -n "$2" ]]; then echo "$2"; elif [[ "$1" == claude ]]; then echo "${FACTORY_CLAUDE_BUILD_MODEL:-}"; fi
+}
+
+# Claude builders share one usage limit: finish jobs rather than spread it over many.
+claude_slot() { # claude_slot <agent> <force> <job>
+  local f n=0 max="${FACTORY_MAX_CLAUDE_BUILDERS:-2}" names=""
+  [[ "$1" == claude && "$2" != 1 ]] && ((max > 0)) || return 0
+  for f in "$JOBS_DIR"/*/job.json; do
+    [[ -f "$f" ]] || continue
+    if jq -e --arg job "$3" '.kind == "build" and .agent == "claude" and .job != $job and (.paused // "") != "yes"
+        and ((.phase // "building") | IN("building", "fixing"))' "$f" >/dev/null; then
+      n=$((n + 1)); names+=" $(jq -r .job "$f")"
+    fi
+  done
+  ((n < max)) || die "$n Claude builders are already at work ($names ); finish or pause one first (--force to start anyway)"
+}
+
 start_agent() { # start_agent <name> <kind> <pane> <brief-path> <prompt>
   local name="$1" kind="$2" pane="$3" prompt="$5" try
   local -a args
   read -r -a args <<<"${FACTORY_AGENT_ARGS[$kind]:-}"
+  # Set by dispatch and reassign (builders only); a reviewer runs on its CLI's own default.
+  [[ -z "${BUILD_MODEL:-}" ]] || args+=(--model "$BUILD_MODEL")
   local out
   for try in 1 2 3; do
     if out="$(herdr agent start "$name" --kind "$kind" --pane "$pane" --timeout 90000 -- "${args[@]}" 2>&1)"; then break; fi
@@ -129,9 +151,10 @@ start_agent() { # start_agent <name> <kind> <pane> <brief-path> <prompt>
 # ── dispatch ─────────────────────────────────────────────────────────────────
 
 cmd_dispatch() {
-  local repo="" issue="" agent="" issue_repo="" note="" dry=0 force=0
+  local repo="" issue="" agent="" issue_repo="" note="" dry=0 force=0 model="" BUILD_MODEL=""
   while (($#)); do
     case "$1" in
+      --model) model="$2"; shift 2 ;;
       --agent) agent="$2"; shift 2 ;;
       --issue-repo) issue_repo="$2"; shift 2 ;;
       --note) note="$2"; shift 2 ;;
@@ -144,6 +167,8 @@ cmd_dispatch() {
   [[ -n "$repo" && "$issue" =~ ^[0-9]+$ ]] || die "usage: factory dispatch <repo> <issue> --agent <agent>"
   [[ -n "$agent" ]] || die "dispatch: --agent is required (${AGENTS[*]})"
   check_agent "$agent"
+  BUILD_MODEL="$(build_model "$agent" "$model")" || exit 1
+  [[ $dry == 1 ]] || claude_slot "$agent" "$force" "$repo-$issue"
   issue_repo="${issue_repo:-$repo}"
 
   local path pr_repo iss_repo
@@ -566,9 +591,11 @@ tick() {
 }
 
 cmd_reassign() {
-  local job="" agent="" reviewer="" after="" note=""
+  local job="" agent="" reviewer="" after="" note="" force=0 model="" BUILD_MODEL=""
   while (($#)); do
     case "$1" in
+      --model) model="$2"; shift 2 ;;
+      --force) force=1; shift ;;
       --agent) agent="$2"; shift 2 ;;
       --reviewer) reviewer="$2"; shift 2 ;;
       --review-after) after="$2"; shift 2 ;;
@@ -579,6 +606,8 @@ cmd_reassign() {
   done
   [[ -n "$job" && -f "$JOBS_DIR/$job/job.json" && -n "$agent" ]] || die "usage: factory reassign <job> --agent <agent>"
   check_agent "$agent"; [[ -z "$reviewer" ]] || check_agent "$reviewer"
+  BUILD_MODEL="$(build_model "$agent" "$model")" || exit 1
+  claude_slot "$agent" "$force" "$job"
   need_herdr
   local f="$JOBS_DIR/$job/job.json" pane old name
   [[ "$(jq -r .kind "$f")" == build ]] || die "only build jobs can be reassigned"
