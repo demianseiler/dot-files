@@ -366,6 +366,32 @@ enter_ci() { job_set "$1" phase ci; job_set "$1" ci_since "$(date +%s)"; }
 #                          \--(n findings)--> fixing --(READY)--> ci
 #   ci --(green)--> ready      ci --(failures, first time)--> fixing --(READY)--> ci
 #   ci --(failures again)--> ready, with the failures named (the builder explains them in the PR)
+# A builder that goes FACTORY_STALL_MINUTES without a new commit is stalled: tell the owner
+# once per stall. The clock restarts on a new commit, on a prompt sent to the builder
+# (findings, CI), and on dispatch or reassign. Building and fixing phases only.
+check_stall() { # check_stall <job> <job.json>
+  local job="$1" f="$2" head since now mins="${FACTORY_STALL_MINUTES:-60}"
+  ((mins > 0)) || return 0
+  head="$(git -C "$(jq -r .worktree "$f")" rev-parse HEAD 2>/dev/null)" || return 0
+  now="$(date +%s)"
+  if [[ "$head" != "$(jq -r '.progress_head // ""' "$f")" ]]; then
+    job_set "$job" progress_head "$head"; job_set "$job" progress_at "$now"
+    job_set "$job" stall_notified ""
+    return 0
+  fi
+  # progress_at is set on the first tick that sees the job, so it also stands in for dispatch.
+  since="$(jq -r '[(.progress_at // 0), (.sent_at // 0), (.reassigned_at // 0)
+    | tostring | tonumber? // 0] | max' "$f")"
+  if ((now - since < mins * 60)); then
+    # A prompt or reassign restarted the clock: no longer stalled.
+    [[ -n "$(jq -r '.stall_notified // ""' "$f")" ]] && job_set "$job" stall_notified ""
+    return 0
+  fi
+  [[ "$(jq -r '.stall_notified // ""' "$f")" == "$since" ]] && return 0
+  job_set "$job" stall_notified "$since"
+  notify "factory: $job stalled" "$(jq -r .agent "$f") has made no commit in $(((now - since) / 60)) min ($(pane_context "$(jq -r .pane_id "$f")") context); check it, or factory reassign" request
+}
+
 tick() {
   shopt -s nullglob
   local d f job phase pane marker url pr reviewer rjob rf n pr_repo checks pending failed
@@ -397,6 +423,7 @@ tick() {
         continue
       fi
     fi
+    if [[ "$phase" == building || "$phase" == fixing ]]; then check_stall "$job" "$f"; fi
     case "$phase" in
       building)
         pr=""
@@ -524,7 +551,8 @@ cmd_reassign() {
   local tmp; tmp="$(mktemp)"
   jq --arg a "$agent" --arg n "$name" --arg r "$reviewer" --arg old "$old" '
     .agent = $a | .name = $n | .phase = "building" | .paused = "" | .internal_errors = "0"
-    | .blocked_notified = "" | .previous_agents = ((.previous_agents // []) + [$old])
+    | .blocked_notified = "" | .stall_notified = "" | .reassigned_at = (now | floor)
+    | .previous_agents = ((.previous_agents // []) + [$old])
     | if $r != "" then .reviewer = $r else . end' "$f" >"$tmp" && mv "$tmp" "$f"
   if [[ -n "$after" ]]; then
     local ts; ts="$(date -d "$after" +%s)" || die "bad --review-after time '$after'"
@@ -616,6 +644,7 @@ cmd_status() {
         ready) stage="READY to merge" ;;
         *) [[ "$prinfo" == "#"* ]] && stage="PR open" ;;
       esac
+      [[ -n "$(jq -r '.stall_notified // ""' "$f")" ]] && stage="STALLED ($stage)"
       [[ "$(jq -r '.paused // ""' "$f")" == yes ]] && stage="PAUSED ($stage)"
     fi
     marker="$(pane_marker "$pane")"

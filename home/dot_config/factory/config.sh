@@ -43,7 +43,9 @@ declare -gA FACTORY_AGENT_ARGS=(
   # Codex never asks; anything the sandbox blocks fails and Codex works around it or
   # reports BLOCKED. The pnpm package store is writable too, so dependency changes install.
   [codex]="--sandbox workspace-write --ask-for-approval never -c sandbox_workspace_write.network_access=true -c check_for_update_on_startup=false -c sandbox_workspace_write.writable_roots=[\"$HOME/.local/share/pnpm/store\"]"
-  [pi]="--model local-llama/qwen3.8-27b"
+  # Thinking low (owner, 2026-12-16): at ~18 tok/s, medium thinking spent most of a
+  # 4-hour job reasoning, and filled the context so it compacted every ~20 minutes.
+  [pi]="--model local-llama/qwen3.8-27b --thinking low"
   [claude]="--permission-mode auto"
 )
 
@@ -60,6 +62,10 @@ declare -gA FACTORY_REVIEWER=(
 FACTORY_READY_SOUND="/usr/share/sounds/freedesktop/stereo/complete.oga"
 # Played when a job needs the owner (blocked, a question, stuck), whether or not herdr shows its popup.
 FACTORY_ATTENTION_SOUND="/usr/share/sounds/freedesktop/stereo/dialog-warning.oga"
+
+# Minutes a builder may go without a new commit before `factory watch` alerts the owner
+# (attention sound, STALLED in status). 0 turns it off.
+FACTORY_STALL_MINUTES=60
 
 # The local model behind Pi. Checked before every Pi dispatch.
 FACTORY_LOCAL_LLM_URL="http://192.168.86.20:18080"
