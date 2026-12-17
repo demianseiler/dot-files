@@ -251,11 +251,12 @@ cmd_dispatch() {
 # ── review ───────────────────────────────────────────────────────────────────
 
 cmd_review() {
-  local repo="" pr="" agent="" force=0
+  local repo="" pr="" agent="" force=0 note=""
   while (($#)); do
     case "$1" in
       --agent) agent="$2"; shift 2 ;;
       --force) force=1; shift ;;
+      --note) note="$2"; shift 2 ;;
       -*) die "review: unknown flag $1" ;;
       *) if [[ -z "$repo" ]]; then repo="$1"; elif [[ -z "$pr" ]]; then pr="${1#\#}"; else die "review: extra argument $1"; fi; shift ;;
     esac
@@ -285,10 +286,12 @@ cmd_review() {
   name="${name:0:32}"
   [[ ! -e "$JOBS_DIR/$job" ]] || die "job $job already exists (factory clean $job)"
 
-  info "fetching $head"
-  git -C "$path" fetch --quiet origin "$head"
+  # The PR's own ref, not its branch: it outlives the branch, so a merged PR can be reviewed.
+  info "fetching PR #$pr ($head)"
+  git -C "$path" fetch --quiet origin "+refs/pull/$pr/head:refs/remotes/origin/pr/$pr" ||
+    die "cannot fetch PR #$pr"
   local wt worktree ws pane
-  wt="$(herdr worktree create --cwd "$path" --branch "$branch" --base "origin/$head" --label "review #$pr" --no-focus)" ||
+  wt="$(herdr worktree create --cwd "$path" --branch "$branch" --base "origin/pr/$pr" --label "review #$pr" --no-focus)" ||
     die "herdr worktree create failed"
   worktree="$(jq -r .result.worktree.path <<<"$wt")"
   ws="$(jq -r .result.workspace.workspace_id <<<"$wt")"
@@ -302,6 +305,7 @@ cmd_review() {
   echo "REVIEW-FINDINGS.md" >>"$(git -C "$worktree" rev-parse --git-common-dir)/info/exclude"
   local -A v=([PR_REPO]="$pr_repo" [PR]="$pr" [PR_TITLE]="$title" [PR_URL]="$url" [WORKTREE]="$worktree" [FINDINGS]="$findings")
   render "$CONFIG_DIR/review.md" v >"$jobdir/brief.md"
+  [[ -z "$note" ]] || printf '\n## Owner'"'"'s note\n\n%s\n' "$note" >>"$jobdir/brief.md"
   jq -n --arg job "$job" --arg repo "$repo" --arg pr "$pr" --arg pr_repo "$pr_repo" --arg title "$title" \
     --arg agent "$agent" --arg name "$name" --arg branch "$branch" --arg worktree "$worktree" --arg ws "$ws" \
     --arg pane "$pane" --arg at "$(date -Iseconds)" --arg build_job "$build_job" --arg findings "$findings" \
@@ -355,6 +359,8 @@ send_builder() { # send_builder <job> <jobdir> <what> <prompt>
   job_set "$job" sent_marker "$(pane_marker "$(jq -r .pane_id "$f")")"
   job_set "$job" sent_head "$(pr_head "$(jq -r .pr_repo "$f")" "$(jq -r .pr "$f")")"
   job_set "$job" sent_at "$(date +%s)"
+  local lpr; lpr="$(jq -r '.pr // empty' "$f" 2>/dev/null)"
+  [[ -n "$lpr" ]] && gh pr edit "$lpr" -R "$(jq -r .pr_repo "$f")" --remove-label ready-to-merge >/dev/null 2>&1 || true
   herdr agent prompt "$(jq -r .name "$f")" "$prompt" >/dev/null || return 1
   job_set "$job" phase fixing
   info "$job: $what sent to $(jq -r .name "$f")"
@@ -367,6 +373,15 @@ enter_ci() { job_set "$1" phase ci; job_set "$1" ci_since "$(date +%s)"; }
 #                          \--(n findings)--> fixing --(READY)--> ci
 #   ci --(green)--> ready      ci --(failures, first time)--> fixing --(READY)--> ci
 #   ci --(failures again)--> ready, with the failures named (the builder explains them in the PR)
+# The all-clear on GitHub: label the PR once it's reviewed and green, as the ready sound plays.
+mark_ready() { # mark_ready <job> <pr_repo> <pr>
+  job_set "$1" phase ready
+  gh label create ready-to-merge -R "$2" --color 0E8A16 \
+    --description "Reviewed, CI green: the owner can merge" >/dev/null 2>&1 || true
+  gh pr edit "$3" -R "$2" --add-label ready-to-merge >/dev/null 2>&1 ||
+    warn "$1: could not label #$3 ready-to-merge"
+}
+
 # Keep the ticket's project-board status current (station's AGENTS.md): In Progress when
 # work starts, In Review when its PR opens. Completion is the owner's (merging closes it).
 # A board without the named status (station-bot's has no In Review) is left as it is.
@@ -520,7 +535,7 @@ tick() {
         ((pending == 0)) || continue
         failed="$(jq -r '[.[] | select(.bucket == "fail" or .bucket == "cancel") | .name] | join(", ")' <<<"$checks")"
         if [[ -z "$failed" ]]; then
-          job_set "$job" phase ready
+          mark_ready "$job" "$pr_repo" "$pr"
           notify "PR ready to merge" "$job: #$pr reviewed ($(jq -r '.review_findings // 0' "$f") findings fixed), CI green" ready
         elif [[ "$(jq -r '.ci_round // 0' "$f")" == 0 ]]; then
           job_set "$job" ci_round 1
@@ -539,7 +554,7 @@ tick() {
         (($(jq '[.[] | select(.bucket == "pending")] | length' <<<"$checks") == 0)) || continue
         failed="$(jq -r '[.[] | select(.bucket == "fail" or .bucket == "cancel") | .name] | join(", ")' <<<"$checks")"
         if [[ -z "$failed" ]]; then
-          job_set "$job" phase ready
+          mark_ready "$job" "$pr_repo" "$pr"
           notify "PR ready to merge" "$job: #$pr reviewed, CI now green" ready
         elif [[ "$failed" != "$(jq -r '.ci_failing_checks // ""' "$f")" ]]; then
           job_set "$job" ci_failing_checks "$failed"
