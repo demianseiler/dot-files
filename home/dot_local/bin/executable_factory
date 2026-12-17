@@ -412,7 +412,8 @@ mark_ready() { # mark_ready <job> <pr_repo> <pr>
 # A board without the named status (station-bot's has no In Review) is left as it is.
 board_move() { # board_move <job> <status name>
   local job="$1" status="$2" f="$JOBS_DIR/$1/job.json" spec owner num url item fields pid fid opt
-  spec="${FACTORY_BOARD[$(jq -r .repo "$f")]:-}"; [[ -n "$spec" ]] || return 0
+  # The issue's repo, not the PR's: a station ticket built in station-bot is on station's board.
+  spec="${FACTORY_BOARD[$(jq -r '.issue_repo | sub(".*/"; "")' "$f")]:-}"; [[ -n "$spec" ]] || return 0
   [[ "$(jq -r '.board_status // ""' "$f")" == "$status" ]] && return 0
   owner="${spec%/*}"; num="${spec#*/}"
   url="https://github.com/$(jq -r .issue_repo "$f")/issues/$(jq -r .issue "$f")"
